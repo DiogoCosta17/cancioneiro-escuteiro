@@ -461,6 +461,59 @@ describe('url-song-importer: Musicristo', () => {
   });
 });
 
+// Cancioneiro Verbum Dei: sem <pre>; a cifra original (monoespaçada) vem em JSON embutido
+function verbumDeiPage(data: Record<string, unknown>): string {
+  return `<!DOCTYPE html><html><head><title>Site</title></head><body><h1 class="logo">Site</h1>
+<div class="vd-chord-sheet"><div class="chord-line"><span class="chord-token"><b class="c-root">RÉ</b></span></div><div class="lyric-line">Letra</div></div>
+<iframe src="https://www.youtube.com/embed/abcDEF12345"></iframe>
+<script id="vd-song-raw-data" type="application/json">${JSON.stringify(data)}</script></body></html>`;
+}
+
+describe('url-song-importer: Cancioneiro Verbum Dei', () => {
+  const cifra = [
+    'RÉ        LÁ      SIm',
+    'Caminha - mos jun - tos',
+    '',
+    '{refrão}',
+    '',
+    'SOL  DÓ       RÉ',
+    'Permanecei em Mim (bis)',
+    'DÓ               SOL     LÁ(RÉ)',
+    'é a melhor forma de crescer juntos',
+    '',
+    '{/refrão}',
+    '',
+    '{opcional}',
+    '---- ORIGINAL ----',
+    'Optional line of test',
+    '{/opcional}',
+  ].join('\n');
+
+  it('lê o cifra_raw em colunas exatas, com refrão e sem a letra opcional', () => {
+    const html = verbumDeiPage({ titulo: 'Canção Teste (Taizé)', autor: 'Grupo Teste', tom_original: 'RÉ', cifra_raw: cifra });
+    const extracted = extractSongFromHtml(html, 'https://example.com/cancioneiro/cancao-teste/');
+    expect(extracted.extractionMethod).toBe('verbum-dei');
+    expect(extracted.title).toBe('Canção Teste (Taizé)');
+    expect(extracted.artist).toBe('Grupo Teste');
+    expect(extracted.key).toBe('D');
+    expect(extracted.youtubeUrl).toBe('https://www.youtube.com/watch?v=abcDEF12345');
+    const content = extracted.chordProContent;
+    expect(content).toContain('{Estrofe 1}\n[RÉ]Caminha - [LÁ]mos jun');
+    expect(content).toContain('{Refrão}\n[SOL]Perma[DÓ]necei em [RÉ]Mim (bis)');
+    expect(content).toContain('[LÁ(RÉ)]');
+    expect(content).not.toContain('{/refrão}');
+    expect(content).not.toMatch(/ORIGINAL|Optional/);
+  });
+
+  it('importSongFromUrl usa a cifra do Verbum Dei sem passar pela IA', async () => {
+    stubFetch({ 'r.jina.ai': verbumDeiPage({ titulo: 'Canção Teste', cifra_raw: cifra }), allorigins: null, codetabs: null });
+    const result = await importSongFromUrl('https://example.com/cancioneiro/cancao-teste/');
+    expect(result.title).toBe('Canção Teste');
+    expect(result.content).toContain('[RÉ]Caminha');
+    expect(result.rawResponse).toBe(result.content);
+  });
+});
+
 describe('normalizeDetectedKey', () => {
   it('lê "Do"/"Dó" como Dó (C), não como a letra D', () => {
     expect(normalizeDetectedKey('Do')).toBe('C');

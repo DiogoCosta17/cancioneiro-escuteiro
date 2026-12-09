@@ -207,6 +207,18 @@ describe('ChordPro: leitura, limpeza e conversão', () => {
       expect(converted).toBe('( [Em]   [D]   [C]   [Em]   [D] )');
     });
 
+    it('não confunde letra com palavras que parecem acordes ("em", "Mim") com uma linha de acordes', () => {
+      expect(isChordLine('Permanecei em Mim (bis)')).toBe(false);
+      expect(isChordLine('Sol  Dó  Mim  Ré  (bis)')).toBe(true);
+      const converted = convertToChordPro('SOL  DÓ       RÉ\nPermanecei em Mim (bis)', { exactColumns: true });
+      expect(converted).toBe('[SOL]Perma[DÓ]necei em [RÉ]Mim (bis)');
+    });
+
+    it('junta à letra linhas de acordes com parêntesis nos acordes, mas não marcas de repetição', () => {
+      expect(convertToChordPro('A7(9)          D\nLinha de teste aqui', { exactColumns: true })).toBe('[A7(9)]Linha de teste [D]aqui');
+      expect(convertToChordPro('G   D   (2x)\nLinha de teste')).toContain('[G]   [D]');
+    });
+
     it('snaps chords inside words back to word start to prevent cutting words in half', () => {
       const tab = `              Am
 Se não formos corpos em furacão

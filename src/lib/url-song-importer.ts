@@ -190,7 +190,7 @@ function autoStructureStanzas(chordProText: string): string {
   return structuredBlocks.join('\n\n');
 }
 
-export type ExtractionMethod = 'ultimate-guitar' | 'musicristo' | 'pre-monospace' | 'dom-structured';
+export type ExtractionMethod = 'ultimate-guitar' | 'musicristo' | 'verbum-dei' | 'pre-monospace' | 'dom-structured';
 
 export interface ExtractedSong {
   title: string;
@@ -626,6 +626,59 @@ function extractMusicristo(html: string, doc: Document): ExtractedSong | null {
   };
 }
 
+/** Procura um vídeo do YouTube na página (iframe, link ou JSON com "videoId"). */
+function findYoutubeUrl(html: string, doc: Document): string {
+  const ytIframe = doc.querySelector('iframe[src*="youtube.com/embed/"], iframe[src*="youtu.be/"]');
+  const idMatch = (ytIframe?.getAttribute('src') || '').match(/embed\/([a-zA-Z0-9_-]{11})/);
+  if (idMatch) return `https://www.youtube.com/watch?v=${idMatch[1]}`;
+
+  const href = doc.querySelector('a[href*="youtube.com/watch?v="], a[href*="youtu.be/"]')?.getAttribute('href') || '';
+  if (/^https?:\/\//i.test(href)) return href;
+
+  const ytJsonMatch = html.match(/"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"/);
+  return ytJsonMatch ? `https://www.youtube.com/watch?v=${ytJsonMatch[1]}` : '';
+}
+
+/**
+ * Cancioneiro Verbum Dei (lisboa.verbumdei.org): a página não tem <pre>, mas traz a cifra original em
+ * `<script id="vd-song-raw-data" type="application/json">` (`cifra_raw`: acordes por cima da letra,
+ * em colunas exatas). Marcas próprias: `{refrão}…{/refrão}` e `{opcional}…{/opcional}` (letra extra,
+ * escondida por omissão no site: traduções, 2ª voz), que fica de fora.
+ */
+function extractVerbumDei(html: string, doc: Document): ExtractedSong | null {
+  const script = doc.querySelector('script#vd-song-raw-data');
+  if (!script) return null;
+  let data: Record<string, unknown>;
+  try {
+    data = JSON.parse(script.textContent || '');
+  } catch {
+    return null;
+  }
+  const cifraRaw = typeof data.cifra_raw === 'string' ? data.cifra_raw : '';
+  if (!cifraRaw.trim()) return null;
+
+  const prepared = cifraRaw
+    .replace(/\r\n?/g, '\n')
+    .replace(/^[ \t]*\{opcional\}[\s\S]*?(?:^[ \t]*\{\/opcional\}[ \t]*$|(?![\s\S]))/gim, '')
+    // Etiqueta de abertura em bloco próprio; a de fecho só termina o bloco
+    .replace(/^[ \t]*(\{[^/{}\n][^{}\n]*\})[ \t]*$/gm, '\n$1')
+    .replace(/^[ \t]*\{\/[^{}\n]*\}[ \t]*$/gm, '\n');
+
+  const { content, detectedCapo, detectedKey } = textToChordPro(prepared, true);
+  if (!content.trim()) return null;
+
+  const title = String(data.titulo || '').trim() || doc.querySelector('h1:not(.logo)')?.textContent?.trim() || '';
+  return {
+    title: cleanSongTitle(decodeHtmlEntities(title)),
+    artist: decodeHtmlEntities(String(data.autor || '')).trim(),
+    key: normalizeDetectedKey(String(data.tom_original || '') || detectedKey, content),
+    capo: detectedCapo,
+    youtubeUrl: findYoutubeUrl(html, doc),
+    chordProContent: content,
+    extractionMethod: 'verbum-dei',
+  };
+}
+
 /**
  * Extrai música e metadados diretamente de uma página HTML (CifraClub, Ultimate Guitar, Musicristo,
  * Cifras.com.br, LaCuerda, Letras, Cancioneiros HTML, blogs, etc.).
@@ -647,30 +700,15 @@ export function extractSongFromHtml(html: string, _sourceUrl: string = ''): Extr
   const musicristo = extractMusicristo(html, doc);
   if (musicristo) return musicristo;
 
+  // 1c. Cancioneiro Verbum Dei (cifra monoespaçada em JSON embutido)
+  const verbumDei = extractVerbumDei(html, doc);
+  if (verbumDei) return verbumDei;
+
   // 2. Parser DOM geral
   // Remover elementos de acessibilidade invisíveis (ex: <h2 class="u-srOnly">Menu principal</h2> no CifraClub)
   doc.querySelectorAll('.u-srOnly, [class*="srOnly"], [class*="sr-only"], [aria-hidden="true"]').forEach((el) => el.remove());
 
-  // Extrair link do YouTube se existir na página
-  const ytIframe = doc.querySelector('iframe[src*="youtube.com/embed/"], iframe[src*="youtu.be/"]');
-  if (ytIframe) {
-    const src = ytIframe.getAttribute('src') || '';
-    const idMatch = src.match(/embed\/([a-zA-Z0-9_-]{11})/);
-    if (idMatch) youtubeUrl = `https://www.youtube.com/watch?v=${idMatch[1]}`;
-  }
-  if (!youtubeUrl) {
-    const ytLink = doc.querySelector('a[href*="youtube.com/watch?v="], a[href*="youtu.be/"]');
-    if (ytLink) {
-      const href = ytLink.getAttribute('href') || '';
-      if (/^https?:\/\//i.test(href)) youtubeUrl = href;
-    }
-  }
-  if (!youtubeUrl) {
-    const ytJsonMatch = html.match(/"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"/);
-    if (ytJsonMatch) {
-      youtubeUrl = `https://www.youtube.com/watch?v=${ytJsonMatch[1]}`;
-    }
-  }
+  youtubeUrl = findYoutubeUrl(html, doc);
 
   // Extrair Título e Artista de seletores conhecidos (CifraClub, Cifras, Schema.org, OpenGraph, h1/h2)
   const h1Title = doc.querySelector('h1.t1, .cifra_header h1, h1[itemprop="name"], main h1, article h1, h1')?.textContent?.trim();
@@ -796,8 +834,8 @@ export function extractSongFromHtml(html: string, _sourceUrl: string = ''): Extr
 
 /** Uma extração é "forte" quando veio de dados estruturados/monoespaçados e tem acordes reconhecidos. */
 function isStrongExtraction(ex: ExtractedSong): boolean {
-  // Musicristo: a cifra vem estruturada do próprio site, mesmo quando o cântico só tem letra
-  if (ex.extractionMethod === 'musicristo') return ex.chordProContent.trim().length > 0;
+  // Musicristo / Verbum Dei: a cifra vem estruturada do próprio site, mesmo quando o cântico só tem letra
+  if (ex.extractionMethod === 'musicristo' || ex.extractionMethod === 'verbum-dei') return ex.chordProContent.trim().length > 0;
   return (
     ex.extractionMethod !== 'dom-structured' &&
     ex.chordProContent.trim().length >= 15 &&
@@ -1072,7 +1110,8 @@ export async function importSongFromUrl(
   if (
     (extracted.extractionMethod === 'pre-monospace' ||
       extracted.extractionMethod === 'ultimate-guitar' ||
-      extracted.extractionMethod === 'musicristo') &&
+      extracted.extractionMethod === 'musicristo' ||
+      extracted.extractionMethod === 'verbum-dei') &&
     extracted.title
   ) {
     return {

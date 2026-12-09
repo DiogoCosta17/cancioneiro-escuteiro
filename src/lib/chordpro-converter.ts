@@ -27,7 +27,8 @@ const ALPHA_CHORD_REGEX = /^[A-G][#b]?(?:m|maj|min|dim|[°º]|aug|\+|sus[249]?|a
 // The trailing "-" is a common Portuguese shorthand for minor (e.g., RÉ- = Dm, LÁ- = Am)
 const SOLFEGE_CHORD_REGEX = new RegExp(
   '^(' + SOLFEGE_ROOTS.join('|') + ')[#b]?' +
-  '(?:m|maj|min|dim|[°º]|aug|\\+|sus[249]?|add[0-9]+|[0-9]+|M[0-9]+|7M|7\\+|7\\/4|4\\/7|6\\/9|7\\/9|\\([#b+-]?[0-9a-zA-Z]+\\)|-)*' +
+  // Parêntesis podem ter outra nota em solfejo, com acento: "LÁ(RÉ)"
+  '(?:m|maj|min|dim|[°º]|aug|\\+|sus[249]?|add[0-9]+|[0-9]+|M[0-9]+|7M|7\\+|7\\/4|4\\/7|6\\/9|7\\/9|\\([#b+-]?[0-9a-zA-ZÀ-ÿ#]+\\)|-)*' +
   '(?:\\/(?:' + SOLFEGE_ROOTS.join('|') + '|[A-G])[#b]?)?$',
   'i'
 );
@@ -54,7 +55,13 @@ interface ChordPosition {
 
 function cleanToken(token: unknown): string {
   if (!token || typeof token !== 'string') return '';
-  return token.trim().replace(/^[[\](),;:|]+|[[\](),;:|]+$/g, '');
+  let clean = token.trim().replace(/^[[\](),;:|]+/, '').replace(/[[\](,;:|]+$/, '');
+  // ")" final só sai quando não fecha nada: "Em)" → "Em", mas "A7(9)" e "LÁ(RÉ)" ficam inteiros
+  const count = (s: string, c: string) => s.split(c).length - 1;
+  while (clean.endsWith(')') && count(clean, ')') > count(clean, '(')) {
+    clean = clean.slice(0, -1).replace(/[[\](,;:|]+$/, '');
+  }
+  return clean;
 }
 
 /**
@@ -170,10 +177,12 @@ export function isChordLine(line: unknown): boolean {
   }
 
   let chordCount = 0;
+  let lyricWords = 0;
   for (const token of tokens) {
     if (isChordToken(token)) {
       chordCount++;
     } else {
+      if (LYRIC_WORD_REGEX.test(token)) lyricWords++;
       // Allow chord dividers like |, /, -, :, (, ), 2x, bis
       if (
         token === '|' ||
@@ -189,8 +198,26 @@ export function isChordLine(line: unknown): boolean {
     }
   }
 
-  // If at least 55% of the tokens are chords, treat as a chord line
-  return chordCount / tokens.length >= 0.55;
+  // Uma palavra de letra verdadeira ("Permanecei em Mim") exige uma maioria muito mais clara de acordes:
+  // "em" e "Mim" também são acordes (Em, Mi menor), mas a linha é letra
+  const minRatio = lyricWords > 0 ? 0.8 : 0.55;
+  return chordCount / tokens.length >= minRatio;
+}
+
+// Palavra de letra: 4+ letras, minúsculas depois da inicial (exclui anotações como "FINAL:" ou "(bis)")
+const LYRIC_WORD_REGEX = /^[A-ZÀ-ÖØ-Þ]?[a-zß-öø-ÿ]{3,}[.,;:!?'"»…]*$/;
+
+/**
+ * Uma linha de acordes não se junta à letra seguinte quando é claramente instrumental:
+ * compassos "| G | D |", linha toda entre parêntesis "( Em D C )" ou marca de repetição "(2x)", "bis".
+ * Parêntesis dentro de acordes ("A7(9)", "LÁ(RÉ)") ou anotações ("(no final: Am7)") não contam.
+ */
+function isInstrumentalChordLine(line: string): boolean {
+  return (
+    line.includes('|') ||
+    /^\s*\(.*\)\s*$/.test(line) ||
+    /(?:^|\s)\(?(?:[2-9]\s*x|x\s*[2-9]|bis)\)?(?=\s|$)/i.test(line)
+  );
 }
 
 /**
@@ -467,10 +494,10 @@ export function convertToChordPro(text: unknown, options: ConvertToChordProOptio
     if (isChordLine(current)) {
       const nextLine = i + 1 < lines.length ? lines[i + 1] : null;
 
-      // Se a linha de acordes tiver barras '|' / parêntesis instrumentais, ou se a linha seguinte também for de acordes/vazia,
-      // mantém como linha instrumental
+      // Se a linha de acordes for instrumental (compassos, parêntesis à volta, repetição), ou se a linha seguinte
+      // também for de acordes/vazia, mantém como linha instrumental
       const looksInstrumental =
-        /[|()]/.test(current) ||
+        isInstrumentalChordLine(current) ||
         nextLine === null ||
         nextLine.trim() === '' ||
         isChordLine(nextLine);
