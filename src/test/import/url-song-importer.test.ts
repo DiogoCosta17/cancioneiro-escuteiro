@@ -17,6 +17,7 @@ import {
   looksLikeBlockedPage,
   stripTablatureAndFooters,
 } from '../../lib/url-song-importer';
+import { normalizeDetectedKey } from '../../lib/gemini-vision';
 
 // Codifica o atributo como o Ultimate Guitar faz: aspas e & como entidades, apóstrofos em bruto
 function ugPage(payload: unknown): string {
@@ -361,5 +362,113 @@ Com a alegria de quem serve
     expect(extracted.chordProContent).toContain('[A9]Caminhamos [F#m]todos os [E]dias');
     expect(extracted.chordProContent).toContain('{Refrão}');
     expect(extracted.chordProContent).toContain('[E]Vamos cantar [A9]juntos');
+  });
+});
+
+// Musicristo (Next.js): a cifra vem no payload RSC (`self.__next_f.push`) e no DOM, com cada acorde
+// num <span aria-hidden="true"> por cima da sílaba (em solfejo) e &nbsp; quando a sílaba não tem acorde.
+const MUSICRISTO_CHANT = {
+  id: 1,
+  slug: 'cancao-teste',
+  title: 'Canção Teste',
+  authors: 'Grupo Teste',
+  originalKey: 'Do',
+  youtubeId: 'abcDEF12345',
+  sections: [
+    { kind: 'verse', lines: [[{ chord: null, text: 'Capo 2' }]] },
+    {
+      kind: 'verse',
+      lines: [
+        [
+          { chord: null, text: 'Intro: ', inline: true },
+          { chord: 'C', text: ' ', inline: true },
+          { chord: 'G', text: '', inline: true },
+        ],
+      ],
+    },
+    {
+      kind: 'verse',
+      lines: [
+        [
+          { chord: 'C', text: 'Sempre a ca' },
+          { chord: 'G', text: 'minhar          ' },
+          { chord: 'Am', text: '' },
+        ],
+        [
+          { chord: 'F', text: 'Eu' },
+          { chord: 'G', text: ' juntos' },
+        ],
+      ],
+    },
+    { kind: 'chorus', lines: [[{ chord: 'C', text: 'Alerta para servir' }]] },
+  ],
+};
+
+function musicristoPayloadScript(chant: unknown): string {
+  const rscLine = `2c:["$","$L4f",null,${JSON.stringify({ chant })}]\n`;
+  return `<script>self.__next_f.push([1,${JSON.stringify(rscLine)}])</script>`;
+}
+
+const NBSP = ' ';
+const mcCell = (chord: string | null, text: string) =>
+  `<span class="inline-flex flex-col"><span aria-hidden="true"${chord ? ' data-chord=""' : ''}>${chord ?? NBSP}</span><span class="whitespace-pre"><span>${text}</span></span></span>`;
+
+const MUSICRISTO_DOM = `<div data-slot="chant-reader"><header><h1>Canção do DOM</h1>
+<div><span><span class="sr-only">Autores:</span> Grupo do DOM</span><span>Tom original <strong>Ré</strong></span></div></header>
+<div data-slot="chord-sheet">
+<section class="flex flex-col"><div data-slot="chord-line">${mcCell('Ré', 'Sempre ')}${mcCell(null, 'a ')}${mcCell(null, 'ca')}${mcCell('Lá', 'minhar')}</div>
+<div data-slot="chord-line">${mcCell('Si-', 'Com ')}${mcCell(null, 'alegria    ')}${mcCell('Fá#m', '')}</div></section>
+<section aria-label="Refrão" class="flex flex-col font-bold"><div data-slot="chord-line">${mcCell('Sol', 'Alerta ')}${mcCell(null, 'para ')}${mcCell('Ré', 'servir')}</div></section>
+</div></div>`;
+
+describe('url-song-importer: Musicristo', () => {
+  it('lê as secções, acordes, autores, tom, capo e YouTube do payload do Next.js', () => {
+    const html = `<!DOCTYPE html><html><head><title>Canção Teste · Site</title></head><body>${MUSICRISTO_DOM}${musicristoPayloadScript(MUSICRISTO_CHANT)}</body></html>`;
+    const extracted = extractSongFromHtml(html, 'https://example.com/canticos/ver/cancao-teste');
+    expect(extracted.extractionMethod).toBe('musicristo');
+    expect(extracted.title).toBe('Canção Teste');
+    expect(extracted.artist).toBe('Grupo Teste');
+    expect(extracted.key).toBe('C');
+    expect(extracted.capo).toBe(2);
+    expect(extracted.youtubeUrl).toBe('https://www.youtube.com/watch?v=abcDEF12345');
+    const content = extracted.chordProContent;
+    expect(content).not.toContain('Capo');
+    expect(content).toMatch(/\{Intro\}\n\[C\] ?\[G\]\n/);
+    expect(content).toContain('{Estrofe 1}\n[C]Sempre a ca[G]minhar [Am]\n[F]Eu [G]juntos');
+    expect(content).toContain('{Refrão}\n[C]Alerta para servir');
+  });
+
+  it('lê os acordes do DOM (aria-hidden, solfejo) quando não há payload', () => {
+    const html = `<!DOCTYPE html><html><head><title>Canção do DOM · Site</title></head><body>${MUSICRISTO_DOM}</body></html>`;
+    const extracted = extractSongFromHtml(html, 'https://example.com/canticos/ver/cancao-do-dom');
+    expect(extracted.extractionMethod).toBe('musicristo');
+    expect(extracted.title).toBe('Canção do DOM');
+    expect(extracted.artist).toBe('Grupo do DOM');
+    expect(extracted.key).toBe('D');
+    const content = extracted.chordProContent;
+    expect(content).toContain('{Estrofe 1}\n[D]Sempre a ca[A]minhar\n[Bm]Com alegria [F#m]');
+    expect(content).toContain('{Refrão}\n[G]Alerta para [D]servir');
+    expect(content).not.toContain(NBSP);
+  });
+
+  it('importSongFromUrl devolve a cifra do Musicristo sem passar pela IA', async () => {
+    const html = `<!DOCTYPE html><html><head><title>x</title></head><body>${musicristoPayloadScript(MUSICRISTO_CHANT)}</body></html>`;
+    stubFetch({ 'r.jina.ai': html, allorigins: null, codetabs: null });
+    const result = await importSongFromUrl('https://example.com/canticos/ver/cancao-teste');
+    expect(result.title).toBe('Canção Teste');
+    expect(result.content).toContain('[C]Sempre a ca[G]minhar');
+    expect(result.rawResponse).toBe(result.content);
+  });
+});
+
+describe('normalizeDetectedKey', () => {
+  it('lê "Do"/"Dó" como Dó (C), não como a letra D', () => {
+    expect(normalizeDetectedKey('Do')).toBe('C');
+    expect(normalizeDetectedKey('Dó')).toBe('C');
+    expect(normalizeDetectedKey('Dó m')).toBe('Cm');
+    expect(normalizeDetectedKey('Ré')).toBe('D');
+    expect(normalizeDetectedKey('D')).toBe('D');
+    expect(normalizeDetectedKey('', '[Dó]Linha de teste')).toBe('C');
+    expect(normalizeDetectedKey('', '[Dm]Linha de teste')).toBe('Dm');
   });
 });

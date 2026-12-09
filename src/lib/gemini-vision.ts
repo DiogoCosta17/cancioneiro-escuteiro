@@ -22,7 +22,8 @@ export function normalizeDetectedKey(rawKey: string, content: string = ''): stri
   if (rawKey && rawKey.trim()) {
     let clean = rawKey.trim().replace(/^key:\s*/i, '').replace(/^tom:\s*/i, '').trim();
     const isMinor = /(-|m\b|menor|minor)/i.test(clean) && !/maj|maior/i.test(clean);
-    const match = clean.match(/([a-gA-G]|d[óo]|r[ée]|mi|f[áa]|sol|l[áa]|si)(#|b|♯|♭)?/i);
+    // Solfejo primeiro: senão "Do"/"Dó" era lido como D (a letra D) em vez de C
+    const match = clean.match(/(d[óo]|r[ée]|mi|f[áa]|sol|l[áa]|si|[a-gA-G])(#|b|♯|♭)?/i);
     if (match) {
       const rootStr = match[1].toLowerCase();
       const acc = (match[2] || '').replace('♯', '#').replace('♭', 'b');
@@ -38,7 +39,7 @@ export function normalizeDetectedKey(rawKey: string, content: string = ''): stri
   const matches = content.match(/\[([^\]]+)\]/g);
   if (matches && matches.length > 0) {
     const firstChord = matches[0].replace(/[[\]]/g, '').trim().split('/')[0];
-    const rootMatch = firstChord.match(/^([A-G]|d[óo]|r[ée]|mi|f[áa]|sol|l[áa]|si)(#|b|♯|♭)?/i);
+    const rootMatch = firstChord.match(/^(d[óo]|r[ée]|mi|f[áa]|sol|l[áa]|si|[A-G])(#|b|♯|♭)?/i);
     if (rootMatch) {
       // Menor só quando o "m" minúsculo (ou "-") vem logo a seguir à fundamental: "C7M" e "Cmaj7" são maiores
       const quality = firstChord.slice(rootMatch[0].length);

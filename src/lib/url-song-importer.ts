@@ -1,4 +1,4 @@
-import { convertToChordPro } from './chordpro-converter';
+import { convertToChordPro, solfegeToAlpha } from './chordpro-converter';
 import { cleanAndAlignChordPro } from './chordpro-parser';
 import { normalizeDetectedKey, ConversionResult } from './gemini-vision';
 import { supabase } from './supabase';
@@ -190,7 +190,7 @@ function autoStructureStanzas(chordProText: string): string {
   return structuredBlocks.join('\n\n');
 }
 
-export type ExtractionMethod = 'ultimate-guitar' | 'pre-monospace' | 'dom-structured';
+export type ExtractionMethod = 'ultimate-guitar' | 'musicristo' | 'pre-monospace' | 'dom-structured';
 
 export interface ExtractedSong {
   title: string;
@@ -376,8 +376,258 @@ function extractUltimateGuitar(html: string, doc: Document): ExtractedSong | nul
   };
 }
 
+/** Segmento de uma linha do Musicristo: o acorde fica por cima do início do texto. */
+interface ChordSegment {
+  chord: string | null;
+  text: string;
+}
+
+interface MusicristoSection {
+  kind: string;
+  lines: ChordSegment[][];
+}
+
 /**
- * Extrai música e metadados diretamente de uma página HTML (CifraClub, Ultimate Guitar,
+ * Junta o payload RSC do Next.js (`self.__next_f.push([1,"..."])`), onde vem a cifra estruturada.
+ */
+function readNextFlightPayload(html: string): string {
+  let payload = '';
+  for (const m of html.matchAll(/self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)/g)) {
+    try {
+      payload += JSON.parse(m[1]);
+    } catch {
+      // Pedaço mal formado: os restantes continuam válidos
+    }
+  }
+  return payload;
+}
+
+/** Recorta o objeto JSON que começa em `start` (contando chavetas fora de strings). */
+function sliceJsonObject(src: string, start: number): string | null {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < src.length; i++) {
+    const c = src[i];
+    if (inString) {
+      if (c === '\\') i++;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') inString = true;
+    else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return src.slice(start, i + 1);
+  }
+  return null;
+}
+
+/** No formato RSC, um "$" literal no início de uma string vem escrito como "$$". */
+function rscString(value: unknown): string {
+  const s = typeof value === 'string' ? value : '';
+  return s.startsWith('$$') ? s.slice(1) : s;
+}
+
+interface MusicristoChant {
+  title: string;
+  authors: string;
+  originalKey: string;
+  youtubeId: string;
+  sections: MusicristoSection[];
+}
+
+/** Lê o objeto `chant` (título, autores, tom, secções com acordes) do payload do Next.js. */
+function readMusicristoChant(html: string): MusicristoChant | null {
+  if (!html.includes('__next_f') || !/chant/.test(html)) return null;
+  const payload = readNextFlightPayload(html);
+  let from = 0;
+  for (;;) {
+    const idx = payload.indexOf('"chant":{', from);
+    if (idx < 0) return null;
+    from = idx + 1;
+    const json = sliceJsonObject(payload, idx + '"chant":'.length);
+    if (!json) continue;
+    let chant: Record<string, unknown>;
+    try {
+      chant = JSON.parse(json);
+    } catch {
+      continue;
+    }
+    // As secções podem vir como referência preguiçosa ("$5a"): aí fica a leitura pelo DOM
+    if (!Array.isArray(chant.sections)) continue;
+    const sections: MusicristoSection[] = (chant.sections as Array<Record<string, unknown>>).map((s) => ({
+      kind: rscString(s?.kind),
+      lines: (Array.isArray(s?.lines) ? (s.lines as unknown[]) : []).map((line) =>
+        (Array.isArray(line) ? (line as Array<Record<string, unknown>>) : []).map((seg) => ({
+          chord: rscString(seg?.chord).trim() || null,
+          text: rscString(seg?.text),
+        }))
+      ),
+    }));
+    return {
+      title: decodeHtmlEntities(rscString(chant.title)).trim(),
+      authors: decodeHtmlEntities(rscString(chant.authors)).trim(),
+      originalKey: rscString(chant.originalKey).trim(),
+      youtubeId: rscString(chant.youtubeId).trim(),
+      sections,
+    };
+  }
+}
+
+/**
+ * Lê a cifra do DOM renderizado do Musicristo: `[data-slot="chord-sheet"]` > `section` > `[data-slot="chord-line"]`.
+ * Cada acorde é um `<span aria-hidden="true">` antes da sílaba (vazio, só com &nbsp;, quando não há acorde).
+ * Os acordes aparecem em solfejo (Mi, Sol#m): são convertidos para a notação alfabética.
+ */
+function readMusicristoDomSections(sheet: Element): MusicristoSection[] {
+  const sections: MusicristoSection[] = [];
+  const sectionEls = Array.from(sheet.querySelectorAll('section'));
+  const groups = sectionEls.length > 0 ? sectionEls : [sheet];
+
+  for (const sectionEl of groups) {
+    const label = sectionEl.getAttribute('aria-label') || '';
+    const kind = /refr[aã]o|coro|chorus/i.test(label) ? 'chorus' : label || 'verse';
+    const lines: ChordSegment[][] = [];
+
+    for (const lineEl of Array.from(sectionEl.querySelectorAll('[data-slot="chord-line"]'))) {
+      const segments: ChordSegment[] = [];
+      const pushText = (text: string) => {
+        if (segments.length === 0) segments.push({ chord: null, text: '' });
+        segments[segments.length - 1].text += text;
+      };
+      const walk = (node: Node) => {
+        for (const child of Array.from(node.childNodes)) {
+          if (child.nodeType === 3) {
+            pushText(child.textContent || '');
+          } else if (child.nodeType === 1) {
+            const el = child as Element;
+            if (el.getAttribute('aria-hidden') === 'true') {
+              const chord = (el.textContent || '').replace(/[\s​-‍⁠﻿]+/g, '');
+              if (chord) segments.push({ chord: solfegeToAlpha(chord), text: '' });
+            } else {
+              walk(el);
+            }
+          }
+        }
+      };
+      walk(lineEl);
+      lines.push(segments);
+    }
+    if (lines.length > 0) sections.push({ kind, lines });
+  }
+  return sections;
+}
+
+const MUSICRISTO_CAPO_LINE_RE = /^\s*(?:capo(?:traste|dastro)?|braçadeira)\s*(?:na|no|:)?\s*(\d+)/i;
+const MUSICRISTO_INTRO_LABEL_RE = /^\s*intro(?:du[çc][aã]o)?\.?\s*:?\s*/i;
+
+/** Converte uma linha de segmentos {acorde, texto} em ChordPro: "[E]Eis-me aqui, [B]Jesus". */
+function renderChordSegments(segments: ChordSegment[]): string {
+  let out = '';
+  for (const seg of segments) {
+    const text = seg.text.replace(/[ ​-‍⁠﻿]/g, (c) => (c === ' ' ? ' ' : ''));
+    if (seg.chord) {
+      // Espaço no início do texto ("Eu[G#m] serei") pertence ao intervalo antes do acorde
+      const lead = text.match(/^\s*/)?.[0] || '';
+      if (lead && out && !/\s$/.test(out)) out += ' ';
+      out += `[${seg.chord}]${text.slice(lead.length)}`;
+    } else {
+      out += text;
+    }
+  }
+  // Os espaços longos só serviam para afastar o acorde seguinte no ecrã
+  return out.replace(/[ \t]{2,}/g, ' ').trim();
+}
+
+function musicristoSectionHeader(kind: string, verseNumber: () => number): string {
+  const k = kind.toLowerCase();
+  if (/chorus|refr|coro/.test(k)) return '{Refrão}';
+  if (/bridge|ponte/.test(k)) return '{Ponte}';
+  if (/pre-?chorus|pr[eé]-?refr/.test(k)) return '{Pré-Refrão}';
+  if (/intro/.test(k)) return '{Intro}';
+  if (/outro|ending|final|coda/.test(k)) return '{Final}';
+  if (/solo|instrumental/.test(k)) return '{Solo}';
+  return `{Estrofe ${verseNumber()}}`;
+}
+
+/**
+ * Musicristo (Next.js): a cifra vem estruturada por secções e sílabas no payload RSC e no DOM
+ * (`data-slot="chord-sheet"`). Os acordes do DOM estão marcados com aria-hidden, por isso o parser
+ * genérico (que remove esses elementos) perdia-os todos.
+ */
+function extractMusicristo(html: string, doc: Document): ExtractedSong | null {
+  const chant = readMusicristoChant(html);
+  const sheet = doc.querySelector('[data-slot="chord-sheet"]');
+  const sections = chant?.sections.length ? chant.sections : sheet ? readMusicristoDomSections(sheet) : [];
+  if (sections.length === 0) return null;
+
+  let capo: number | null = null;
+  let verse = 0;
+  const nextVerse = () => ++verse;
+  const blocks: string[] = [];
+
+  for (const section of sections) {
+    let header = '';
+    const bodyLines: string[] = [];
+
+    section.lines.forEach((segments, lineIdx) => {
+      const hasChords = segments.some((s) => s.chord);
+      const plain = segments.map((s) => s.text).join('').trim();
+
+      // Linha "Capo 3" sem acordes: é metadado, não letra
+      const capoMatch = !hasChords ? plain.match(MUSICRISTO_CAPO_LINE_RE) : null;
+      if (capoMatch) {
+        capo = capo ?? parseCapo(capoMatch[1]);
+        return;
+      }
+
+      // "Intro: D E A" no início da secção: vira cabeçalho {Intro}
+      const first = segments[0];
+      if (lineIdx === 0 && first && !first.chord && MUSICRISTO_INTRO_LABEL_RE.test(first.text)) {
+        header = '{Intro}';
+        const rest = [{ chord: null, text: first.text.replace(MUSICRISTO_INTRO_LABEL_RE, '') }, ...segments.slice(1)];
+        const rendered = renderChordSegments(rest);
+        if (rendered) bodyLines.push(rendered);
+        return;
+      }
+
+      const rendered = renderChordSegments(segments);
+      if (rendered) bodyLines.push(rendered);
+    });
+
+    if (bodyLines.length === 0) continue;
+    blocks.push(`${header || musicristoSectionHeader(section.kind, nextVerse)}\n${bodyLines.join('\n')}`);
+  }
+
+  const content = cleanAndAlignChordPro(blocks.join('\n\n'));
+  if (!content.trim()) return null;
+
+  const reader = doc.querySelector('[data-slot="chant-reader"]');
+  const domTitle = reader?.querySelector('h1')?.textContent?.trim() || '';
+  const domAuthors =
+    Array.from(reader?.querySelectorAll('.sr-only') || [])
+      .find((el) => /autor/i.test(el.textContent || ''))
+      ?.parentElement?.textContent?.replace(/^\s*autor(?:es)?\s*:\s*/i, '')
+      .trim() || '';
+  const domKey =
+    Array.from(reader?.querySelectorAll('strong') || [])
+      .find((el) => /tom\s+original/i.test(el.parentElement?.textContent || ''))
+      ?.textContent?.trim() || '';
+  const ytFromPayload = html.match(/\\?"youtubeId\\?"\s*:\s*\\?"([a-zA-Z0-9_-]{11})/)?.[1] || '';
+  const youtubeId = chant?.youtubeId || ytFromPayload;
+
+  const authors = chant?.authors || domAuthors;
+  return {
+    title: cleanSongTitle(chant?.title || domTitle),
+    artist: /^desconhecid[oa]$/i.test(authors) ? '' : authors,
+    key: normalizeDetectedKey(chant?.originalKey || domKey, content),
+    capo,
+    youtubeUrl: youtubeId ? `https://www.youtube.com/watch?v=${youtubeId}` : '',
+    chordProContent: content,
+    extractionMethod: 'musicristo',
+  };
+}
+
+/**
+ * Extrai música e metadados diretamente de uma página HTML (CifraClub, Ultimate Guitar, Musicristo,
  * Cifras.com.br, LaCuerda, Letras, Cancioneiros HTML, blogs, etc.).
  */
 export function extractSongFromHtml(html: string, _sourceUrl: string = ''): ExtractedSong {
@@ -392,6 +642,10 @@ export function extractSongFromHtml(html: string, _sourceUrl: string = ''): Extr
   // 1. Ultimate Guitar (JSON estruturado)
   const ug = extractUltimateGuitar(html, doc);
   if (ug) return ug;
+
+  // 1b. Musicristo (secções estruturadas; tem de correr antes de se removerem os elementos aria-hidden)
+  const musicristo = extractMusicristo(html, doc);
+  if (musicristo) return musicristo;
 
   // 2. Parser DOM geral
   // Remover elementos de acessibilidade invisíveis (ex: <h2 class="u-srOnly">Menu principal</h2> no CifraClub)
@@ -542,6 +796,8 @@ export function extractSongFromHtml(html: string, _sourceUrl: string = ''): Extr
 
 /** Uma extração é "forte" quando veio de dados estruturados/monoespaçados e tem acordes reconhecidos. */
 function isStrongExtraction(ex: ExtractedSong): boolean {
+  // Musicristo: a cifra vem estruturada do próprio site, mesmo quando o cântico só tem letra
+  if (ex.extractionMethod === 'musicristo') return ex.chordProContent.trim().length > 0;
   return (
     ex.extractionMethod !== 'dom-structured' &&
     ex.chordProContent.trim().length >= 15 &&
@@ -815,7 +1071,8 @@ export async function importSongFromUrl(
   // e as estrofes/refrão já foram estruturados deterministicamente.
   if (
     (extracted.extractionMethod === 'pre-monospace' ||
-      extracted.extractionMethod === 'ultimate-guitar') &&
+      extracted.extractionMethod === 'ultimate-guitar' ||
+      extracted.extractionMethod === 'musicristo') &&
     extracted.title
   ) {
     return {
