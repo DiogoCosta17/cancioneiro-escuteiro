@@ -167,16 +167,21 @@ describe('ChordPro: leitura, limpeza e conversão', () => {
     it('does not split words like "ossos" or "nosso" into "os [D]sos" or "nos [D]so"', () => {
       const input = 'Se não for os[D]sos do nos[A]so amor';
       const output = cleanAndAlignChordPro(input);
-      expect(output).toBe('Se não for [D]ossos do [A]nosso amor');
+      // O acorde fica na sílaba onde estava: só não se separa a palavra
+      expect(output).toBe(input);
       expect(output).not.toContain('os [D]sos');
       expect(output).not.toContain('nos [A]so');
+    });
+
+    it('mantém o acorde na sílaba tónica de "nasceu" (não o adianta para o início da palavra)', () => {
+      expect(cleanAndAlignChordPro('Deus Meni[Re]no nas[Si-]ceu lá')).toBe('Deus Meni[Re]no nas[Si-]ceu lá');
     });
 
     it('does not split real words that start like an article ("as[G]sim", "dos[G]sel", "os[D]tentar")', () => {
       expect(cleanAndAlignChordPro('Foi as[G]sim que eu vi')).toBe('Foi as[G]sim que eu vi');
       expect(cleanAndAlignChordPro('Sob o dos[G]sel do céu')).toBe('Sob o dos[G]sel do céu');
-      expect(cleanAndAlignChordPro('Sem os[D]tentar nada')).toBe('Sem [D]ostentar nada');
-      expect(cleanAndAlignChordPro('Quero as[C]pirar ao céu')).toBe('Quero [C]aspirar ao céu');
+      expect(cleanAndAlignChordPro('Sem os[D]tentar nada')).toBe('Sem os[D]tentar nada');
+      expect(cleanAndAlignChordPro('Quero as[C]pirar ao céu')).toBe('Quero as[C]pirar ao céu');
       // Artigos realmente colados continuam a ser separados
       expect(cleanAndAlignChordPro('Abrindo os[Lá]olhos')).toBe('Abrindo os [Lá]olhos');
       expect(cleanAndAlignChordPro('Cantam as[G]flores')).toBe('Cantam as [G]flores');

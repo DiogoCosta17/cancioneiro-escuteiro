@@ -99,11 +99,11 @@ export function cleanAndAlignChordPro(content: string): string {
 
     trimmed = trimmed.replace(/(^|\s)([A-Za-zÀ-ÖØ-öø-ÿ0-9]+)\[([^\]]+)\]([A-Za-zÀ-ÖØ-öø-ÿ0-9]+)/g, (match, space, w1, chord, w2) => {
       const combined = (w1 + w2).toLowerCase();
-      if (SINGLE_WORDS_WITH_PREFIX.has(combined)) {
-        return `${space}[${chord}]${w1}${w2}`;
-      }
+      // "nas[Si-]ceu", "nos[A]so": palavra única que começa como um artigo. O acorde fica na sílaba onde está
+      // (mudá-lo para o início da palavra adiantava-o uma sílaba); só não se separa a palavra em duas.
+      const isSingleWord = SINGLE_WORDS_WITH_PREFIX.has(combined);
       // "as[G]sim", "dos[G]sel", "as[C]sento": um "s" de cada lado é o "ss" no meio de uma palavra, nunca um artigo colado
-      if (SAFE_GLUED_PREFIXES.test(w1) && !/^s/i.test(w2)) {
+      if (!isSingleWord && SAFE_GLUED_PREFIXES.test(w1) && !/^s/i.test(w2)) {
         return `${space}${w1} [${chord}]${w2}`;
       }
       // Se um acorde dividiu uma palavra de 2 ou 3 letras (ex: "s[F]ó" -> "[F]só", "co[C]m" -> "[C]com")
